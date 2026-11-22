@@ -11,7 +11,7 @@ import math
 import pathlib
 
 import numpy as np
-from tinygrad import Tensor, dtypes, nn
+from tinygrad import Tensor, nn
 from tinygrad.nn.state import load_state_dict, safe_load
 
 SAMPLE_RATE, FPS = 16000, 25
