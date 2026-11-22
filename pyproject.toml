@@ -1,0 +1,27 @@
+[project]
+name = "avatarforcing-tinygrad"
+version = "0.0.1"
+description = "AvatarForcing (real-time audio-driven talking-head diffusion) in tinygrad"
+readme = "README.md"
+license = { text = "CC-BY-NC-4.0" }
+authors = [{ name = "John Robinson", email = "johnrobinsn@gmail.com" }]
+requires-python = ">=3.11"
+dependencies = [
+    "tinygrad @ git+https://github.com/tinygrad/tinygrad.git@7a829f31f872f883c2233e34ecf25762dffbc44e",
+    "numpy",
+    "pyyaml",
+    "pillow",
+]
+
+[project.optional-dependencies]
+eval = ["soundfile", "scikit-image"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.metadata]
+allow-direct-references = true
+
+[tool.hatch.build.targets.wheel]
+packages = ["avatarforcing_tinygrad"]

@@ -1,0 +1,12 @@
+avatarforcing-tinygrad
+Copyright 2026 John Robinson
+
+A tinygrad reimplementation of AvatarForcing (Ki, Jang, Jo, Yoon, Hwang, CVPR 2026;
+https://github.com/TaekyungKi/AvatarForcing), licensed CC BY-NC 4.0 (non-commercial use only). This repository is
+an adaptation and is distributed under the same license: see LICENSE.md.
+
+The streaming changes (2-branch CFG, KV update folded into sampling) follow the AvatarVoice fork
+(https://github.com/johnrobinsn/AvatarForcing). The sampler's float64-free reformulation follows the MLX port in
+AvatarVoice (https://github.com/johnrobinsn/AvatarVoice/tree/main/mlx_port) and avatarforcing-mlx.
+
+Model weights are not included; they are downloaded from the authors' release.
