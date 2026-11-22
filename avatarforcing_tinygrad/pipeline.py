@@ -58,6 +58,11 @@ class AvatarPipeline:
     pcm, n = AudioEncoder.prepare(pcm, normalize=normalize)
     return self.audio(Tensor(pcm).unsqueeze(0), n).realize()
 
+  def audio_features_bucketed(self, pcm: np.ndarray, normalize: bool = True, bucket_frames: int = 25) -> np.ndarray:
+    """(n_frames, 512) features, identical to audio_features, from one captured graph per 1 s bucket (padded +
+    masked; see Wav2Vec2.masked). For streaming phrases of arbitrary length without a compile per new length."""
+    return self.audio.bucketed(pcm, normalize=normalize, bucket_frames=bucket_frames)
+
   def _decode(self, s: Tensor) -> Tensor:
     img = self.dec(s, self.feats)
     return ((img.float().clip(-1, 1) + 1) * 127.5).round().cast(dtypes.uint8).permute(0, 2, 3, 1).realize()

@@ -46,10 +46,10 @@ class Attention:
     self.heads = heads
     self.q_proj, self.k_proj, self.v_proj, self.out_proj = (nn.Linear(d, d) for _ in range(4))
 
-  def __call__(self, x: Tensor) -> Tensor:
+  def __call__(self, x: Tensor, key_mask: Tensor | None = None) -> Tensor:
     B, T, D = x.shape
     sh = lambda t: t.reshape(B, T, self.heads, D // self.heads).transpose(1, 2)
-    o = sh(self.q_proj(x)).scaled_dot_product_attention(sh(self.k_proj(x)), sh(self.v_proj(x)))
+    o = sh(self.q_proj(x)).scaled_dot_product_attention(sh(self.k_proj(x)), sh(self.v_proj(x)), attn_mask=key_mask)
     return self.out_proj(o.transpose(1, 2).reshape(B, T, D))
 
 
@@ -64,8 +64,8 @@ class EncoderLayer:
     self.attention, self.layer_norm = Attention(), nn.LayerNorm(768)
     self.feed_forward, self.final_layer_norm = FeedForward(), nn.LayerNorm(768)
 
-  def __call__(self, x: Tensor) -> Tensor:
-    x = self.layer_norm(x + self.attention(x))
+  def __call__(self, x: Tensor, key_mask: Tensor | None = None) -> Tensor:
+    x = self.layer_norm(x + self.attention(x, key_mask))
     return self.final_layer_norm(x + self.feed_forward(x))
 
 
@@ -98,6 +98,50 @@ class Wav2Vec2:
     return outs
 
 
+  def masked(self, audio: Tensor, m0: Tensor, interp: Tensor, mn: Tensor) -> list[Tensor]:
+    """The same network on audio padded to a fixed bucket, exactly equal to running it on the valid prefix:
+    m0 (T0,) marks conv0's valid outputs (its GroupNorm statistics are taken over those only; the unpadded convs
+    leave the valid prefix untouched); interp (N, T50) resamples the valid 50 Hz frames to the n video frames (zero
+    rows beyond n); mn (N,) marks those n frames, zeroed before the positional conv (which then sees the same zero
+    padding as the exact run) and masked out of attention. One graph per bucket instead of one compile per length."""
+    x = audio.unsqueeze(1)
+    c0 = self.feature_extractor["conv_layers"][0]
+    x = c0.conv(x)
+    m = m0.reshape(1, 1, -1); cnt = m.sum()
+    mean = (x * m).sum(-1, keepdim=True) / cnt
+    var = (((x - mean) * m) ** 2).sum(-1, keepdim=True) / cnt
+    gn = c0.layer_norm
+    x = gelu((x - mean) * (var + gn.eps).rsqrt() * gn.weight.reshape(1, -1, 1) + gn.bias.reshape(1, -1, 1))
+    for layer in self.feature_extractor["conv_layers"][1:]: x = layer(x)
+    x = interp.unsqueeze(0) @ x.transpose(1, 2)                                     # (1, N, 512)
+    fp = self.feature_projection
+    mask = mn.reshape(1, -1, 1)
+    x = fp["projection"](fp["layer_norm"](x)) * mask
+    enc = self.encoder
+    x = enc["layer_norm"](x + enc["pos_conv_embed"](x.transpose(1, 2)).transpose(1, 2))
+    key_mask = (mn > 0.5).reshape(1, 1, 1, -1)
+    outs = []
+    for layer in enc["layers"]:
+      x = layer(x, key_mask)
+      outs.append(x)
+    return outs
+
+
+def bucket_inputs(n_samples: int, n_frames: int, bucket_frames: int) -> tuple[int, np.ndarray, np.ndarray, np.ndarray]:
+  """Host-side masks for Wav2Vec2.masked: valid conv0 outputs, the align_corners interpolation matrix, frame mask."""
+  N = -(-n_frames // bucket_frames) * bucket_frames
+  Lb = N * SAMPLES_PER_FRAME
+  conv_len = lambda L: [L := (L - k) // s + 1 for k, s in [(10, 5)] + [(3, 2)] * 4 + [(2, 2)] * 2]
+  T0b, T50b, T0, T50 = conv_len(Lb)[0], conv_len(Lb)[-1], conv_len(n_samples)[0], conv_len(n_samples)[-1]
+  m0 = (np.arange(T0b) < T0).astype(np.float32)
+  pos = np.arange(n_frames, dtype=np.float64) * ((T50 - 1) / (n_frames - 1) if n_frames > 1 else 0.0)
+  lo = np.minimum(np.floor(pos).astype(np.int64), T50 - 1); hi = np.minimum(lo + 1, T50 - 1); w = pos - lo
+  interp = np.zeros((N, T50b), np.float32)
+  interp[np.arange(n_frames), lo] += (1 - w); interp[np.arange(n_frames), hi] += w
+  mn = (np.arange(N) < n_frames).astype(np.float32)
+  return Lb, m0, interp, mn
+
+
 class AudioEncoder:
   """wav2vec2 + AvatarForcing's audio projection: 16 kHz PCM -> (1, n_frames, 512) audio features."""
   def __init__(self):
@@ -118,6 +162,24 @@ class AudioEncoder:
     h = Tensor.stack(*self.wav2vec2(audio, n_frames), dim=2)            # (B, T, 12, 768): layer-major per frame
     p = self.audio_projection
     return p[1](p[0](h.reshape(h.shape[0], n_frames, -1))).silu()
+
+  def _bucketed(self, audio: Tensor, m0: Tensor, interp: Tensor, mn: Tensor) -> Tensor:
+    h = Tensor.stack(*self.wav2vec2.masked(audio, m0, interp, mn), dim=2)
+    p = self.audio_projection
+    return p[1](p[0](h.reshape(1, interp.shape[0], -1))).silu().realize()
+
+  def bucketed(self, pcm: np.ndarray, normalize: bool = True, bucket_frames: int = 25) -> np.ndarray:
+    """(n_frames, 512) features, identical to __call__ on the exact length, computed in a captured graph per bucket
+    of `bucket_frames` video frames (25 = 1 s). The padding is never seen by the valid frames."""
+    from tinygrad import TinyJit
+    pcm, n = AudioEncoder.prepare(pcm, normalize=normalize)
+    pcm = pcm[:n * SAMPLES_PER_FRAME]
+    Lb, m0, interp, mn = bucket_inputs(len(pcm), n, bucket_frames)
+    if not hasattr(self, "_jits"): self._jits = {}
+    if Lb not in self._jits: self._jits[Lb] = TinyJit(self._bucketed)
+    x = np.zeros(Lb, np.float32); x[:len(pcm)] = pcm
+    out = self._jits[Lb](*(Tensor(a).realize() for a in (x[None], m0, interp, mn)))
+    return out.numpy()[0, :n]
 
 
 def load_audio_encoder(wav2vec_dir: str | pathlib.Path, flow_pth_rest: dict[str, Tensor]) -> AudioEncoder:
