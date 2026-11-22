@@ -86,3 +86,64 @@ Latent relative-RMS error vs the fp32 PyTorch reference over primer + 6 blocks:
 fp16 drifts ~4× less than bf16, the same pattern as Parakeet. The MLX port kept fp32 as its default because bf16
 cost visible quality (per-frame SSIM 0.9975 → 0.976 against fp32). So the like-for-like comparison is tinygrad fp16
 (~45 ms) against MLX's fp32 default (58 ms), pending an SSIM check once the decoder is ported.
+
+## The audio encoder: wav2vec2-base + AvatarForcing's projection
+
+- HF `model.safetensors` loads directly (`safe_load`). The positional conv uses the legacy weight-norm keys
+  (`weight_g` (1,1,128) and `weight_v`), folded at load as `w = g·v/‖v‖` with the norm per kernel position.
+  **Gotcha:** doing that arithmetic on tensors still on tinygrad's DISK device (lazy views into the safetensors file)
+  fails with `unsupported size in bitcast`. Move them to the GPU first.
+- wav2vec2's `"gelu"` is exact (erf); tinygrad's `.gelu()` is the tanh approximation. Use `0.5·x·(1+erf(x/√2))`.
+- AvatarForcing resamples the 50 Hz conv features to 25 fps *before* the transformer (`F.interpolate(linear,
+  align_corners=True)`), uses all 12 layer outputs (layer-major per frame, 9216-dim) → Linear → LayerNorm → SiLU,
+  and replicate-pads short audio to `n_frames × 640` samples.
+- Parity on 5.4 s and 2.0 s of real speech: layer outputs ≤ 1.2e-4, projected features ≤ 1.3e-5.
+
+## The motion autoencoder (LIA encoder + warping StyleGAN2 decoder)
+
+Ported with the exact rewrites the MLX port validated in `decoder_fast_torch.py`:
+- modulated conv = `conv(x·style, W)·demod`, one shared weight instead of grouped per-sample weights;
+- `upfirdn2d` as depthwise convs;
+- the Direction QR (of a parameter) precomputed in numpy;
+- equalised-learning-rate scales folded into the weights at load;
+- demodulation's `ΣW²` precomputed.
+
+Parity: encoder ≤ 7e-7 at every scale, decoded 512×512 frames ≤ 3e-5.
+
+**grid_sample, and why layout matters.** tinygrad has no `grid_sample`, so it's 4 gathers (the bilinear corners) with
+zero-padding masks. tinygrad lowers `gather` to a real indexed load, but layout decides its speed: gathering from NCHW
+(each sampled pixel's 32 channels are an image apart) took 13.8 ms at 256² × 32 ch × 10 frames. Gathering from
+channels-last (one contiguous 64-byte run per pixel) took **1.0 ms**, 14× faster; 3.6 ms per corner at 512².
+The encoder's features are fixed per portrait, so they're converted to channels-last once.
+
+**Decoder speed** (10 frames at 512², fp16, M5, JITBEAM=2; target: AvatarVoice's tuned torch-MPS decoder, 150 ms):
+
+| Version | ms / block |
+|---|---|
+| straight port | 248 |
+| + `WINO=1` (tinygrad's Winograd for 3×3 stride-1 convs) | 217 |
+| + blur-first upsampling (below) | **162** |
+
+Profiling showed the time in 3×3 convs. The worst were the up-sampling *transposed* convs, whose output is 2H+1
+(odd sizes again: `r_513_...`, `r_8_5_257_...`) and which Winograd doesn't cover. **Blur-first upsampling** is an exact
+reordering: a stride-2 transposed conv is `zero-insert(x) ⊛ W`, StyleGAN2 then blurs, and convolutions commute. So
+`zero-insert(x) ⊛ blur ⊛ W` is an (uncropped, 2H+2) blur-upsample followed by an ordinary *valid* 3×3 conv with the
+spatially flipped kernel. It's 4× the multiply-adds, but every conv becomes an even-sized stride-1 3×3 that Winograd
+handles. The first try cropped the upsample to 2H and failed at the borders; searching offsets on a small tensor showed
+the interior matched and the edges needed the uncropped 2H+2 map. Parity is unchanged (≤ 2.9e-5).
+
+(The decoder's one-time BEAM search is long: 7–12 minutes, for 512² conv kernels.)
+
+## End to end: portrait + speech → video, all tinygrad (M5)
+
+Same inputs as an fp32 PyTorch CPU reference (`scripts/make_e2e_reference.py`): `data/rumi.jpg`, 5.4 s of speech,
+identical noise; 130 frames. tinygrad re-encodes the speech with its own wav2vec2.
+
+| | Steady block (10 frames) | SSIM vs fp32 PyTorch (mean / min / frames ≥ 0.995) |
+|---|---|---|
+| AvatarVoice MLX pipeline (MLX flow fp32 + torch-MPS decoder fp16) | 210 ms | 0.9975 / 0.9943 / 89% |
+| **tinygrad (flow fp16 + decoder fp16)** | **214 ms** (51 flow + 163 decode) | **0.9979 / 0.9975 / 100%** |
+
+Realtime factor 0.53 (the budget is 400 ms per 10 frames at 25 fps). Same speed as the hybrid MLX/torch pipeline,
+better fidelity to the reference, and one framework instead of two. One block in each run spiked to ~540 ms; to
+investigate. Side by side, tinygrad and PyTorch frames are visually indistinguishable (`data/compare_frame70.png`).

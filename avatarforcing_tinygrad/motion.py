@@ -19,6 +19,8 @@ from tinygrad import Tensor, dtypes
 from tinygrad.nn.state import torch_load
 
 SQRT2 = math.sqrt(2)
+from tinygrad.helpers import getenv  # noqa: E402
+UPSAMPLE = getenv("AF_UPSAMPLE", "blurfirst")  # "blurfirst" (exact reordering, faster) or "transpose" (as the original)
 CH = {4: 512, 8: 512, 16: 512, 32: 512, 64: 256, 128: 128, 256: 64, 512: 32}
 BLUR = np.outer([1, 3, 3, 1], [1, 3, 3, 1]).astype(np.float32); BLUR /= BLUR.sum()
 
@@ -101,12 +103,19 @@ class Decoder:
     W = sd[pre + ".weight"]                                                # (Cout, Cin, k, k), scale folded
     st = style.linear(sd[pre + ".modulation.weight"].T, sd[pre + ".modulation.bias"])  # (B, Cin)
     xs = x * st.reshape(*st.shape, 1, 1).cast(x.dtype)
-    if up: out = xs.conv_transpose2d(W.transpose(0, 1), stride=2)          # weight layout (Cin, Cout, k, k)
+    if up and UPSAMPLE == "blurfirst":
+      # exact reordering: conv_transpose(stride 2) then blur == zero-insert ⊛ W ⊛ blur == (zero-insert ⊛ blur) ⊛ W,
+      # i.e. StyleGAN2's Upsample followed by an ordinary stride-1 conv with the spatially flipped kernel. 4x the MACs,
+      # but even-sized stride-1 3x3 convs (Winograd-eligible) instead of odd-sized (2H+1) transposed ones.
+      C = xs.shape[1]
+      bk = Tensor(BLUR * 4, dtype=xs.dtype).reshape(1, 1, 4, 4).expand(C, 1, 4, 4)
+      out = xs.conv_transpose2d(bk, groups=C, stride=2).conv2d(W.flip((2, 3)))  # uncropped (2H+2) upsample, then valid conv -> 2H
+    elif up: out = xs.conv_transpose2d(W.transpose(0, 1), stride=2)        # weight layout (Cin, Cout, k, k)
     else: out = xs.conv2d(W, padding=k // 2)
     if demod:
-      d = (st.square() @ W.float().square().sum(axis=(2, 3)).T + 1e-8).rsqrt()   # (B, Cout), fp32
+      d = (st.square() @ sd[pre + ".w2T"] + 1e-8).rsqrt()                 # (B, Cout), fp32; w2T precomputed at load
       out = out * d.reshape(*d.shape, 1, 1).cast(out.dtype)
-    if up: out = blur(out, (1, 1), gain=4.0)
+    if up and UPSAMPLE != "blurfirst": out = blur(out, (1, 1), gain=4.0)
     return out
 
   def _styled(self, x, pre, style, up=False):
@@ -115,7 +124,7 @@ class Decoder:
   def __call__(self, s: Tensor, feats_nhwc: list[tuple[Tensor, int]]) -> Tensor:
     """s (B, 512) appearance latent + motion; feats_nhwc: [(feat (B, HW, C), H)] for 8..512. -> image (B, 3, 512, 512)."""
     sd, B = self.sd, s.shape[0]
-    out = self._styled(sd["dec.input.input"].expand(B, 512, 4, 4).cast(s.dtype if s.dtype != dtypes.float else sd["dec.input.input"].dtype), "dec.conv1", s)
+    out = self._styled(sd["dec.input.input"].expand(B, 512, 4, 4).cast(sd["dec.conv1.conv.weight"].dtype), "dec.conv1", s)
     skip_flow = skip = None
     for lvl, (feat, H) in enumerate(feats_nhwc):
       out = self._styled(out, f"dec.convs.{2 * lvl}", s, up=True)
@@ -149,6 +158,7 @@ def load_motion(path: str | pathlib.Path, device: str | None = None) -> tuple[En
       out[k] = (v / math.sqrt(v.shape[1] * v.shape[2] * v.shape[3])).realize()
     elif k.endswith(".conv.weight") and v.ndim == 5:                        # ModulatedConv2d: (1, Cout, Cin, k, k)
       w = v[0]; out[k] = (w / math.sqrt(w.shape[1] * w.shape[2] * w.shape[3])).realize()
+      out[k[:-len("weight")] + "w2T"] = out[k].square().sum(axis=(2, 3)).T.contiguous().realize()  # demod: constant
     elif k.endswith("modulation.weight") or (k.startswith("enc.fc.") and k.endswith("weight")):   # EqualLinear
       out[k] = (v / math.sqrt(v.shape[1])).realize()
     else: out[k] = v.realize()
@@ -157,7 +167,16 @@ def load_motion(path: str | pathlib.Path, device: str | None = None) -> tuple[En
   return Encoder(out), Decoder(out, Tensor(Q.astype(np.float32)).realize())
 
 
-def feats_to_nhwc(feats: list[Tensor], batch: int) -> list[tuple[Tensor, int]]:
+def decoder_to_dtype(dec: Decoder, dtype) -> None:
+  """Cast the decoder's conv weights and biases (the 512x512 image path) to `dtype`. The style path stays fp32:
+  modulation linears, demod sums, the direction Q and the constant input (tiny, and they set the scales)."""
+  for k, v in list(dec.sd.items()):
+    if k.startswith("dec.") and "modulation" not in k and not k.endswith("w2T") and "direction" not in k and k != "dec.input.input":
+      dec.sd[k] = v.cast(dtype).realize()
+
+
+def feats_to_nhwc(feats: list[Tensor], batch: int, dtype=None) -> list[tuple[Tensor, int]]:
   """Encoder features (1, C, H, W) -> channels-last (batch, H*W, C), once per portrait."""
-  return [(f.permute(0, 2, 3, 1).reshape(1, -1, f.shape[1]).expand(batch, f.shape[2] * f.shape[3], f.shape[1]).contiguous().realize(), f.shape[2])
+  cast = (lambda t: t.cast(dtype)) if dtype is not None else (lambda t: t)
+  return [(cast(f.permute(0, 2, 3, 1).reshape(1, -1, f.shape[1]).expand(batch, f.shape[2] * f.shape[3], f.shape[1])).contiguous().realize(), f.shape[2])
           for f in feats]

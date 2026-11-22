@@ -14,7 +14,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-eval = ["soundfile", "scikit-image"]
+eval = ["soundfile", "scikit-image", "av"]
 
 [build-system]
 requires = ["hatchling"]
