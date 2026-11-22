@@ -147,3 +147,33 @@ identical noise; 130 frames. tinygrad re-encodes the speech with its own wav2vec
 Realtime factor 0.53 (the budget is 400 ms per 10 frames at 25 fps). Same speed as the hybrid MLX/torch pipeline,
 better fidelity to the reference, and one framework instead of two. One block in each run spiked to ~540 ms; to
 investigate. Side by side, tinygrad and PyTorch frames are visually indistinguishable (`data/compare_frame70.png`).
+
+**The ~540 ms spike was Python's garbage collector.** One block in 20–40 stalled by 100–500 ms, at a fixed block index
+per run (deterministic, so not thermal). `gc.freeze()` after warm-up moved it, `gc.disable()` removed it: the cyclic
+collector's full pass over tinygrad's large object graph (UOps, captured JITs). `AvatarPipeline.stream` now freezes
+existing objects and pauses collection while streaming. Refcounting still frees almost everything. Max block on the
+M5 dropped from ~540 to 214.9 ms (median 213.7). Every real-time tinygrad loop probably wants this.
+
+## RTX 5090 (Thunderbolt eGPU, same code)
+
+Old tinygrad commit `33cd373a` (the last with the macOS eGPU path), `DEV=NV:CC`, JITBEAM=2. Weights copied to a
+writable directory (that commit opens weights read-write).
+
+Parity: every test passes on NV. Flow loop ≤ 1.7e-5 over primer + 6 blocks, wav2vec2 features ≤ 1.9e-5, encoder
+≤ 1.5e-6, decoded frames 8.2e-5.
+
+| | Flow (steady block) | Decoder (10 frames 512²) | Block total | Realtime factor | SSIM mean / min / ≥ 0.995 |
+|---|---|---|---|---|---|
+| M5 (Metal) | 50 ms | 163 ms | 214 ms | 0.53 | 0.9979 / 0.9975 / 100% |
+| RTX 5090 (NV, eGPU) | 62 ms | **22 ms** | **83 ms** | **0.21** | 0.9979 / 0.9976 / 100% |
+
+- The decoder, compute-bound 512² convs, is **7.4× faster** on the 5090. Same Winograd + blur-first code, kernels
+  re-searched for the new GPU.
+- The flow transformer is *slower* on the 5090 than on the M5. A block is ~2,170 small kernels (24 tokens per pass),
+  and BEAM'd kernels are ~25–40 µs each, mostly launch latency, even for 8 MB matmuls. That's the regime where a big
+  GPU on the far end of a Thunderbolt link doesn't help, and where fusing more (or batching more frames per pass)
+  would.
+- Without BEAM the 5090 flow block is 120 ms: the default skinny-matmul kernels reach only ~26 GB/s.
+- **Gotcha: the process that runs the BEAM search stays slow.** The first e2e run (searching from scratch) measured
+  flow at 242 ms per block. The host spent ~190 ms per block in HCQ signal waits. Fresh processes using the cached
+  kernels: 55 ms (bench) / 62 ms (in the pipeline). So benchmark in a second process after the search.

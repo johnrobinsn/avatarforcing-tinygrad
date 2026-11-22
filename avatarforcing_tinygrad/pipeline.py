@@ -7,6 +7,7 @@
 """
 from __future__ import annotations
 
+import gc
 import pathlib
 import time
 from dataclasses import dataclass
@@ -72,17 +73,24 @@ class AvatarPipeline:
     if noises is None:
       r = np.random.default_rng(seed)
       noises = [r.standard_normal((1, CLIP, 512)).astype(np.float32)] + [r.standard_normal((1, BLOCK, 512)).astype(np.float32) for _ in range(blocks)]
-    sync = Device[Device.DEFAULT].synchronize
-    sync(); t0 = time.perf_counter()
-    x = self.sampler.prime(wa[:, :CLIP], self.r_s, Tensor(noises[0])); x.realize(); sync()
-    t_flow = (time.perf_counter() - t0) * 1000
-    for i in range(0, CLIP, BLOCK):
-      t0 = time.perf_counter(); f = self.decode(x[:, i:i + BLOCK]); t_dec = (time.perf_counter() - t0) * 1000
-      yield f, BlockTiming(t_flow if i == 0 else 0.0, t_dec)
-    for b in range(blocks):
-      t = CLIP + BLOCK * b
+    # Python's cyclic GC, walking tinygrad's object graph, stalls one block in ~20 by 100-500 ms: freeze what exists
+    # and pause collection while streaming (refcounting still frees almost everything).
+    gc_was_enabled = gc.isenabled(); gc.collect(); gc.freeze(); gc.disable()
+    try:
+      sync = Device[Device.DEFAULT].synchronize
       sync(); t0 = time.perf_counter()
-      x = self.sampler.step(wa[:, t - 2:t + BLOCK], self.r_s, x, Tensor(noises[b + 1]), t - 2); x.realize(); sync()
+      x = self.sampler.prime(wa[:, :CLIP], self.r_s, Tensor(noises[0])); x.realize(); sync()
       t_flow = (time.perf_counter() - t0) * 1000
-      t0 = time.perf_counter(); f = self.decode(x[:, 2:]); t_dec = (time.perf_counter() - t0) * 1000
-      yield f, BlockTiming(t_flow, t_dec)
+      for i in range(0, CLIP, BLOCK):
+        t0 = time.perf_counter(); f = self.decode(x[:, i:i + BLOCK]); t_dec = (time.perf_counter() - t0) * 1000
+        yield f, BlockTiming(t_flow if i == 0 else 0.0, t_dec)
+      for b in range(blocks):
+        t = CLIP + BLOCK * b
+        sync(); t0 = time.perf_counter()
+        x = self.sampler.step(wa[:, t - 2:t + BLOCK], self.r_s, x, Tensor(noises[b + 1]), t - 2); x.realize(); sync()
+        t_flow = (time.perf_counter() - t0) * 1000
+        t0 = time.perf_counter(); f = self.decode(x[:, 2:]); t_dec = (time.perf_counter() - t0) * 1000
+        yield f, BlockTiming(t_flow, t_dec)
+    finally:
+      gc.unfreeze()
+      if gc_was_enabled: gc.enable()

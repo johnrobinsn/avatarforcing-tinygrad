@@ -32,6 +32,7 @@ if __name__ == "__main__":
   prime = []
   for _ in range(3):  # primer: eager, capture, replay
     sync(); t0 = time.perf_counter(); x = s.prime(wa[:, :CLIP], wr, rnd(1, CLIP, 512)); sync(); prime.append((time.perf_counter() - t0) * 1000)
+  if os.environ.get("GCFREEZE"): import gc; gc.collect(); gc.freeze(); gc.disable()
   steps = []
   for b in range(n):
     t = CLIP + b * BLOCK
