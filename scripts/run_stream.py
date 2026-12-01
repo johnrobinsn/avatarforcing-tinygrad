@@ -19,9 +19,10 @@ from tinygrad import Device, dtypes  # noqa: E402
 
 from avatarforcing_tinygrad.pipeline import AvatarPipeline  # noqa: E402
 
-PRE = os.environ.get("AF_PRETRAINED", "/Users/jr/code/AvatarVoice/avatarforcing/pretrained_dir")
-PORTRAIT = os.environ.get("AF_PORTRAIT", "/Users/jr/code/AvatarVoice/data/rumi.jpg")
-SPEECH = os.environ.get("AF_SPEECH", "/Users/jr/code/parakeet-tinygrad/samples/hello.wav")
+SIBLINGS = pathlib.Path(__file__).resolve().parents[2]  # the folder holding this repo, AvatarVoice and the other ports
+PRE = os.environ.get("AF_PRETRAINED", str(SIBLINGS / "AvatarVoice/avatarforcing/pretrained_dir"))
+PORTRAIT = os.environ.get("AF_PORTRAIT", str(SIBLINGS / "AvatarVoice/data/rumi.jpg"))
+SPEECH = os.environ.get("AF_SPEECH", str(SIBLINGS / "parakeet-tinygrad/samples/hello.wav"))
 DT = {"float32": dtypes.float, "half": dtypes.half, "bfloat16": dtypes.bfloat16}
 
 

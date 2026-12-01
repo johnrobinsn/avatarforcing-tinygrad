@@ -14,7 +14,8 @@ from avatarforcing_tinygrad.audio import AudioEncoder, load_audio_encoder  # noq
 from avatarforcing_tinygrad.flow import FlowTransformer  # noqa: E402
 from avatarforcing_tinygrad.weights import load_flow  # noqa: E402
 
-AF = os.environ.get("AF_PRETRAINED", "/Users/jr/code/AvatarVoice/avatarforcing/pretrained_dir")
+SIBLINGS = pathlib.Path(__file__).resolve().parents[2]  # the folder holding this repo, AvatarVoice and the other ports
+AF = os.environ.get("AF_PRETRAINED", str(SIBLINGS / "AvatarVoice/avatarforcing/pretrained_dir"))
 FAILED = 0
 
 

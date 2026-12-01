@@ -19,7 +19,8 @@ from avatarforcing_tinygrad.flow import BLOCK, CLIP, FlowTransformer  # noqa: E4
 from avatarforcing_tinygrad.sampler import FastSampler  # noqa: E402
 from avatarforcing_tinygrad.weights import load_flow, set_dtype  # noqa: E402
 
-PTH = os.environ.get("AF_FLOW_PTH", "/Users/jr/code/AvatarVoice/avatarforcing/pretrained_dir/flow_transformer.pth")
+SIBLINGS = pathlib.Path(__file__).resolve().parents[2]  # the folder holding this repo, AvatarVoice and the other ports
+PTH = os.environ.get("AF_FLOW_PTH", str(SIBLINGS / "AvatarVoice/avatarforcing/pretrained_dir/flow_transformer.pth"))
 
 if __name__ == "__main__":
   n = int(sys.argv[1]) if len(sys.argv) > 1 else 30

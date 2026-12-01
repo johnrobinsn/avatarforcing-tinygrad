@@ -12,7 +12,8 @@ from tinygrad import Device, Tensor  # noqa: E402
 
 from avatarforcing_tinygrad.motion import feats_to_nhwc, load_motion  # noqa: E402
 
-PTH = os.environ.get("AF_MOTION_PTH", "/Users/jr/code/AvatarVoice/avatarforcing/pretrained_dir/motion_autoencoder.pth")
+SIBLINGS = pathlib.Path(__file__).resolve().parents[2]  # the folder holding this repo, AvatarVoice and the other ports
+PTH = os.environ.get("AF_MOTION_PTH", str(SIBLINGS / "AvatarVoice/avatarforcing/pretrained_dir/motion_autoencoder.pth"))
 FAILED = 0
 
 
