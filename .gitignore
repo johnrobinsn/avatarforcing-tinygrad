@@ -3,3 +3,7 @@ __pycache__/
 *.pyc
 weights/
 data/
+
+# blog drafts: kept locally, not published
+BLOG_ARTICLE.md
+BLOG_NOTES.md

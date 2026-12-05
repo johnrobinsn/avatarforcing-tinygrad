@@ -10,3 +10,6 @@ The streaming changes (2-branch CFG, KV update folded into sampling) follow the 
 AvatarVoice (https://github.com/johnrobinsn/AvatarVoice/tree/main/mlx_port) and avatarforcing-mlx.
 
 Model weights are not included; they are downloaded from the authors' release.
+
+fixtures/motion.npz contains AvatarForcing's sample portrait (data/rumi.jpg, which its authors note was generated with
+Gemini) and frames decoded from it by the reference model.
